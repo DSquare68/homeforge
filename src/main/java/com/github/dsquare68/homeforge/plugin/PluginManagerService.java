@@ -201,6 +201,86 @@ public class PluginManagerService {
         return installedPlugins();
     }
 
+    /** Whether a plugin with this id is provisioned or known to PF4J. */
+    public boolean isInstalled(String pluginId) {
+        return installedPlugins.containsKey(pluginId)
+                || (pluginManager != null && pluginManager.getPlugin(pluginId) != null);
+    }
+
+    /**
+     * Installs a jar that was just placed in the plugins directory, without a
+     * restart: provisions its database role/schema and credentials file, then
+     * loads and starts it, which fires {@code onInstall}/{@code onActivate}
+     * and registers its routes via {@link PluginLifecycleCoordinator}.
+     *
+     * <p>On any failure the install is rolled back - plugin unloaded, role and
+     * schema dropped, jar deleted - so the next startup does not pick up a
+     * half-installed plugin.
+     *
+     * @return the installed plugin's id
+     */
+    public synchronized String installPlugin(Path pluginPath) {
+        if (pluginManager == null) {
+            throw new IllegalStateException("Plugin system has not started yet");
+        }
+        if (!hubDb.isDatabaseConfigured()) {
+            throw new IllegalStateException("PostgreSQL is not configured; cannot provision the plugin");
+        }
+
+        PluginDbCredentials credentials = null;
+        boolean provisioned = false;
+        String pluginId = null;
+        try {
+            var fresh = hubDb.provisionIfNeeded(pluginPath);
+            provisioned = fresh.isPresent();
+            credentials = fresh.or(() -> hubDb.readCredentials(pluginPath)).orElseThrow(
+                    () -> new IllegalStateException("No credentials for " + pluginPath.getFileName()));
+            installedPlugins.put(credentials.pluginId(), credentials);
+            if (provisioned) {
+                lifecycleCoordinator.markFreshlyInstalled(List.of(credentials.pluginId()));
+            }
+
+            pluginId = pluginManager.loadPlugin(pluginPath);
+            PluginState state = pluginManager.startPlugin(pluginId);
+            if (state != PluginState.STARTED) {
+                throw new IllegalStateException("Plugin '" + pluginId + "' did not start (state " + state + ")");
+            }
+            log.info("Installed and started plugin '{}' from {}", pluginId, pluginPath.getFileName());
+            return pluginId;
+        } catch (RuntimeException e) {
+            rollBackInstall(pluginPath, pluginId, credentials, provisioned);
+            throw e;
+        }
+    }
+
+    private void rollBackInstall(Path pluginPath, String pluginId, PluginDbCredentials credentials,
+            boolean provisioned) {
+        log.warn("Rolling back install of {}", pluginPath.getFileName());
+        if (pluginId != null) {
+            try {
+                pluginManager.unloadPlugin(pluginId);
+            } catch (RuntimeException e) {
+                log.warn("Could not unload '{}': {}", pluginId, e.getMessage());
+            }
+        }
+        if (credentials != null) {
+            installedPlugins.remove(credentials.pluginId());
+            if (provisioned) {
+                try {
+                    hubDb.deprovision(credentials.pluginId(), credentials.schema());
+                } catch (RuntimeException e) {
+                    log.warn("Could not deprovision '{}': {}", credentials.pluginId(),
+                            NestedExceptionUtils.getMostSpecificCause(e).getMessage());
+                }
+            }
+        }
+        try {
+            Files.deleteIfExists(pluginPath);
+        } catch (IOException e) {
+            log.warn("Could not delete {}: {}", pluginPath, e.getMessage());
+        }
+    }
+
     /**
      * Returns metadata for every currently active plugin, sorted by display name.
      * Called by the UI on each page load — always reflects live plugin state.
